@@ -81,7 +81,7 @@ def _prepare_inference_frame(frame, enhancement: str):
 
 def run_tracking(model, video_path: Path, output_path: Path, confidence: float, progress_callback=None,
                  enhancement: str = "original", imgsz: int = 640, preview_callback=None,
-                 render_output: bool = True, crop_candidates=None):
+                 render_output: bool = True, crop_candidates=None, inference_batch_size=None):
     """Run the same frame-wise YOLO tracking used in FishTrack, without UI dependencies."""
     # Reuse detector weights across jobs, but do not carry tracker history between videos.
     predictor = getattr(model, "predictor", None)
@@ -106,8 +106,14 @@ def run_tracking(model, video_path: Path, output_path: Path, confidence: float, 
         inference_device = "cpu"
         gpu_memory_gb = 0
     # Batch nearby frames through the GPU for better utilization. Ultralytics
-    # updates ByteTrack in frame order for each result in a batch.
-    inference_batch_size = 8 if gpu_memory_gb >= 4 else (4 if inference_device != "cpu" else 1)
+    # updates ByteTrack in frame order for each result in a batch. Allow a
+    # caller override so the batch size can be benchmarked per GPU.
+    if inference_batch_size is None:
+        inference_batch_size = 8 if gpu_memory_gb >= 4 else (4 if inference_device != "cpu" else 1)
+    if (not isinstance(inference_batch_size, (int, np.integer)) or
+            isinstance(inference_batch_size, bool) or inference_batch_size not in {1, 2, 4, 8, 16}):
+        cap.release()
+        raise ValueError("Inference batch size must be one of 1, 2, 4, 8, or 16.")
     writer = None
     if render_output:
         writer = create_video_writer(output_path, fps, width, height)
@@ -134,15 +140,24 @@ def run_tracking(model, video_path: Path, output_path: Path, confidence: float, 
         boxes = result.boxes
         frame_detections = []
         if boxes is not None and len(boxes):
-            xyxy, scores = boxes.xyxy.cpu().tolist(), boxes.conf.cpu().tolist()
-            class_ids = boxes.cls.int().cpu().tolist()
-            track_ids = boxes.id.int().cpu().tolist() if boxes.id is not None else [None] * len(xyxy)
-            for box, score, class_id, track_id in zip(xyxy, scores, class_ids, track_ids):
-                x1, y1, x2, y2 = box
-                names = model.names
-                class_name = names.get(class_id, str(class_id)) if isinstance(names, dict) else names[class_id]
-                if track_id is not None:
+            # Pull all detections to the CPU in one transfer. Reading xyxy, conf,
+            # cls, and IDs separately synchronizes the GPU several times per
+            # frame, which is costly when a clip contains many detections.
+            detection_data = boxes.data.detach().cpu().numpy()
+            has_track_ids = boxes.id is not None
+            names = model.names
+            for detection in detection_data:
+                box = detection[:4].tolist()
+                if has_track_ids:
+                    track_id, score, class_value = detection[4:7]
                     track_id = int(track_id)
+                else:
+                    track_id = None
+                    score, class_value = detection[4:6]
+                score = float(score)
+                class_id = int(class_value)
+                x1, y1, x2, y2 = box
+                class_name = names.get(class_id, str(class_id)) if isinstance(names, dict) else names[class_id]
                 frame_detections.append((box, score, class_name, track_id))
                 rows.append({"frame": frame_idx, "time_seconds": round(frame_idx / fps, 3), "track_id": track_id,
                     "class_id": class_id, "class_name": class_name, "confidence": round(score, 4),
@@ -242,7 +257,8 @@ def run_tracking(model, video_path: Path, output_path: Path, confidence: float, 
         "detection_rows": len(rows), "mean_detections_per_frame": round(len(rows) / frame_idx, 3),
         "unique_track_ids": len(tracked_ids),
         "mean_confidence": round(sum(r["confidence"] for r in rows) / len(rows), 4) if rows else None,
-        "confidence_threshold": confidence, "frame_enhancement": enhancement, "inference_image_size": imgsz, "hardware": hardware,
+        "confidence_threshold": confidence, "frame_enhancement": enhancement, "inference_image_size": imgsz,
+        "inference_batch_size": inference_batch_size, "hardware": hardware,
         "note": "Runtime and output statistics only; accuracy requires ground-truth annotations for this video."}
     if writer is not None:
         metrics["video_encoder"] = writer.encoder
