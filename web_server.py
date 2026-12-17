@@ -14,7 +14,7 @@ import zipfile
 from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest, urlopen
 from io import BytesIO, StringIO
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -51,11 +51,50 @@ model_cache: dict[str, YOLO] = {}
 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seal-inference")
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
 video_conversion_lock = threading.Lock()
-LIVE_DEMO_VIDEO = Path(os.environ["SEAL_LIVE_DEMO_VIDEO"]) if os.environ.get("SEAL_LIVE_DEMO_VIDEO") else APP_DIR / "__no_live_demo_video__"
+LIVE_DEMO_VIDEO = Path(os.environ["SEAL_LIVE_DEMO_VIDEO"]) if os.environ.get("SEAL_LIVE_DEMO_VIDEO") else APP_DIR / "web" / "demo_clip.mp4"
 live_sessions: dict[str, dict] = {}
 live_lock = threading.Lock()
 detector_execution_lock = threading.Lock()
 review_labels_lock = threading.Lock()
+
+
+def normalize_run_metrics(metrics: dict, job_id: str, workdir: Path) -> dict:
+    """Fill traceability and keep older saved species summaries internally consistent."""
+    metrics = dict(metrics or {})
+    metrics.setdefault("job_id", job_id)
+    metrics_path = workdir / "seal_benchmark.json"
+    if not metrics.get("run_started_at"):
+        timestamp = metrics_path.stat().st_ctime if metrics_path.exists() else workdir.stat().st_ctime
+        metrics["run_started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
+    metrics.setdefault("source_filename", (workdir / "input.mp4").name if (workdir / "input.mp4").is_file() else "Uploaded video")
+    classification = metrics.get("species_classification")
+    if classification:
+        classification = dict(classification)
+        decisions = classification.get("track_decisions") or {}
+        labelled = [decision for decision in decisions.values()
+                    if not decision.get("unlabelled") and decision.get("label") not in {None, "", "Unlabelled fish"}]
+        counts = Counter(decision["label"] for decision in labelled)
+        classification["species_counts"] = [{"species": name, "track_count": count} for name, count in counts.most_common()]
+        classification["species_count"] = len(counts)
+        classification["classified_tracks"] = len(decisions)
+        classification["labelled_tracks"] = len(labelled)
+        classification["unlabelled_tracks"] = len(decisions) - len(labelled)
+        detected_tracks = int(metrics.get("unique_track_ids") or classification.get("detected_tracks") or len(decisions))
+        classification["detected_tracks"] = detected_tracks
+        classification["tracks_without_eligible_crops"] = max(0, detected_tracks - len(decisions))
+        min_area = int(classification.get("min_crop_area", 1200))
+        min_confidence = float(classification.get("min_confidence", 0.40))
+        min_agreement = float(classification.get("min_agreement", 0.60))
+        classification["note"] = (
+            f"{len(decisions)} of {detected_tracks} detected tracks had eligible crop predictions; "
+            f"{classification['tracks_without_eligible_crops']} had no sampled crop at least {min_area:,} pixels in area and received no species prediction. "
+            "For each classified track, up to five largest crops from distinct frames are scored and their class probabilities averaged. "
+            "Agreement is the fraction of selected crops whose top class matches the averaged winning label. "
+            f"{classification['unlabelled_tracks']} tracks with crops were retained as Unlabelled fish because confidence was below {min_confidence:.2f} "
+            f"or agreement below {min_agreement:.2f}. These are classifier candidates, not verified identifications."
+        )
+        metrics["species_classification"] = classification
+    return metrics
 
 
 def cached_model(model_path: Path) -> YOLO:
@@ -110,6 +149,16 @@ def process_job(job_id: str, workdir: Path, video_path: Path, confidence: float,
                 crop_candidates=crop_candidates,
             )
         metrics["annotated_video_extension"] = output_path.suffix.lower()
+        with jobs_lock:
+            run_metadata = dict(jobs.get(job_id, {}))
+        metrics.update({
+            "job_id": job_id,
+            "run_started_at": run_metadata.get("run_started_at"),
+            "source_filename": run_metadata.get("source_filename", "Uploaded video"),
+            "confidence_threshold": confidence,
+            "frame_enhancement": enhancement,
+            "inference_image_size": imgsz,
+        })
         metrics["model_file"] = "Fishial detector v26 n3 · detector_v26_n3.zip"
         metrics["model_size_mb"] = round(DEFAULT_WEIGHTS.stat().st_size / (1024 * 1024), 2)
         if species_enabled:
@@ -126,9 +175,23 @@ def process_job(job_id: str, workdir: Path, video_path: Path, confidence: float,
                 ),
                 crop_candidates=crop_candidates,
             )
+            # Persist the largest review crop per track so Species review can show the fish.
+            try:
+                crops_dir = workdir / "species_crops"
+                crops_dir.mkdir(exist_ok=True)
+                for _track_id, _candidates in (crop_candidates or {}).items():
+                    if not _candidates:
+                        continue
+                    _best = max(_candidates, key=lambda item: item[0])
+                    _review = _best[3] if len(_best) > 3 else _best[2]
+                    cv2.imwrite(str(crops_dir / f"track_{int(_track_id)}.jpg"),
+                                cv2.cvtColor(_review, cv2.COLOR_RGB2BGR),
+                                [cv2.IMWRITE_JPEG_QUALITY, 88])
+            except Exception:
+                pass
             metrics["species_classification_seconds"] = round(time.perf_counter() - species_started, 3)
             metrics["video_encoder"] = metrics["species_classification"].get("video_encoder", "unknown")
-            # Match Streamlit: its species pass re-renders the source clip with the same boxes and labels.
+            # Re-render the source clip with the same boxes and labels.
             shutil.move(str(species_output), str(output_path))
             fields = fields + ["species_label", "species_score", "species_unlabelled", "species_agreement", "species_top3"]
         csv_path = workdir / "seal_tracks.csv"
@@ -138,8 +201,7 @@ def process_job(job_id: str, workdir: Path, video_path: Path, confidence: float,
             with detector_execution_lock:
                 metrics["background_video_check"] = run_background_check(model, background_path, confidence, enhancement, imgsz)
         metrics["total_elapsed_seconds"] = round(time.perf_counter() - job_started, 3)
-        with jobs_lock:
-            metrics["source_filename"] = jobs.get(job_id, {}).get("source_filename", "Uploaded video")
+        metrics = normalize_run_metrics(metrics, job_id, workdir)
         metrics_path = workdir / "seal_benchmark.json"
         metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         artifacts = save_deliverable_bundle(rows, metrics, workdir)
@@ -207,7 +269,10 @@ async def create_job(request: Request):
                 shutil.copyfileobj(background.file, destination, length=1024 * 1024)
         with jobs_lock:
             jobs[job_id] = {"state": "queued", "progress": 0, "processed_frames": 0, "total_frames": 0,
-                            "message": "Queued for analysis", "source_filename": Path(video.filename).name}
+                            "message": "Queued for analysis", "source_filename": Path(video.filename).name,
+                            "run_started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "confidence_threshold": confidence, "frame_enhancement": enhancement,
+                            "inference_image_size": imgsz}
         executor.submit(process_job, job_id, workdir, video_path, confidence, enhancement, imgsz, background_path, species_enabled)
         return JSONResponse({"job_id": job_id})
     except ValueError as exc:
@@ -236,6 +301,9 @@ async def job_status(request: Request):
                 "heatmap_url": f"/api/jobs/{job_id}/heatmap.png", "trajectories_url": f"/api/jobs/{job_id}/trajectories.png",
                 "species_enabled": bool(metrics.get("species_classification")),
                 "video_extension": metrics.get("annotated_video_extension", ".webm")}
+    if result and result.get("metrics"):
+        result["metrics"] = normalize_run_metrics(result["metrics"], job_id, RUNS_DIR / job_id)
+        result.setdefault("job_id", job_id)
     return JSONResponse(result or {"error": "Analysis session not found. Restart a new analysis."}, status_code=200 if result else 404)
 
 
@@ -248,10 +316,10 @@ async def latest_job(request: Request):
         if not has_video or not (workdir / "seal_tracks.csv").is_file():
             continue
         try:
-            metrics = json.loads((workdir / "seal_benchmark.json").read_text(encoding="utf-8"))
+            metrics = normalize_run_metrics(json.loads((workdir / "seal_benchmark.json").read_text(encoding="utf-8")), job_id, workdir)
         except (OSError, json.JSONDecodeError):
             continue
-        return JSONResponse({"job_id": job_id, "state": "done", "progress": 1,
+        return JSONResponse({"job_id": job_id, "state": "done", "progress": 1, "metrics": metrics,
             "processed_frames": metrics.get("frames_processed", 0), "total_frames": metrics.get("frames_processed", 0),
             "message": "Restored latest completed analysis", "metrics": metrics,
             "video_url": f"/api/jobs/{job_id}/video", "csv_url": f"/api/jobs/{job_id}/tracks.csv",
@@ -572,10 +640,11 @@ async def start_live(request: Request):
             session_id = uuid.uuid4().hex
             video_path = LIVE_DEMO_VIDEO
         else:
-            return JSONResponse({"error": "Choose a video clip. The bundled demo clip is not present on this computer."}, status_code=400)
+            return JSONResponse({"error": "Choose a video clip. The bundled demo clip could not be found."}, status_code=400)
         (RUNS_DIR / "live" / session_id).mkdir(parents=True, exist_ok=True)
         session = {"state": "loading", "stop": threading.Event(), "frame": None, "frame_number": 0,
                    "loop_count": 1, "detection_count": 0, "track_count": 0, "video_path": str(video_path),
+                   "run_started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                    "started_monotonic": time.perf_counter(), "processed_frames": 0, "inference_total_ms": 0.0,
                    "count_history": [], "centroid_history": []}
         with live_lock:
@@ -639,6 +708,22 @@ def result_file(request: Request, filename: str, media_type: str, download_name:
     if not path.is_file():
         return JSONResponse({"error": "This result is not ready."}, status_code=404)
     return FileResponse(path, media_type=media_type, filename=download_name)
+
+
+def run_export_filename(workdir: Path, job_id: str, kind: str, extension: str) -> str:
+    metrics_path = workdir / "seal_benchmark.json"
+    started = ""
+    if metrics_path.is_file():
+        try:
+            started = str(json.loads(metrics_path.read_text(encoding="utf-8")).get("run_started_at", ""))
+        except (OSError, json.JSONDecodeError):
+            pass
+    match = re.match(r"(\d{4})-(\d{2})-(\d{2})", started)
+    timestamp = metrics_path.stat().st_mtime if metrics_path.exists() else time.time()
+    run_date = "".join(match.groups()) if match else time.strftime("%Y%m%d", time.localtime(timestamp))
+    safe_kind = re.sub(r"[^a-z0-9_-]+", "_", kind.casefold()).strip("_")
+    safe_job_id = re.sub(r"[^a-zA-Z0-9_-]+", "", job_id)
+    return f"seal_{safe_kind}_{run_date}_{safe_job_id}{extension}"
 
 
 async def species_review_crop(request: Request):
@@ -768,10 +853,11 @@ def convert_video_to_webm(source: Path, destination: Path):
 
 
 async def result_video(request: Request):
-    run_dir = RUNS_DIR / request.path_params["job_id"]
+    job_id = request.path_params["job_id"]
+    run_dir = RUNS_DIR / job_id
     webm_path = run_dir / "seal_annotated.webm"
     if webm_path.is_file():
-        return result_file(request, "seal_annotated.webm", "video/webm", "seal_annotated.webm")
+        return result_file(request, "seal_annotated.webm", "video/webm", run_export_filename(run_dir, job_id, "annotated_video", ".webm"))
     mp4_path = run_dir / "seal_annotated.mp4"
     if not mp4_path.is_file():
         return JSONResponse({"error": "No annotated video is available for this run."}, status_code=404)
@@ -780,22 +866,33 @@ async def result_video(request: Request):
     except (OSError, json.JSONDecodeError):
         run_metrics = {}
     if run_metrics.get("video_encoder") in {"NVIDIA NVENC H.264", "Windows Media Foundation H.264"}:
-        return result_file(request, "seal_annotated.mp4", "video/mp4", "seal_annotated.mp4")
+        return result_file(request, "seal_annotated.mp4", "video/mp4", run_export_filename(run_dir, job_id, "annotated_video", ".mp4"))
     try:
         with video_conversion_lock:
             if not webm_path.is_file():
                 await run_in_threadpool(convert_video_to_webm, mp4_path, webm_path)
     except Exception as exc:
         return JSONResponse({"error": f"Could not prepare browser-playable video: {exc}"}, status_code=500)
-    return result_file(request, "seal_annotated.webm", "video/webm", "seal_annotated.webm")
+    return result_file(request, "seal_annotated.webm", "video/webm", run_export_filename(run_dir, job_id, "annotated_video", ".webm"))
 
 
 async def result_csv(request: Request):
-    return result_file(request, "seal_tracks.csv", "text/csv", "seal_tracks.csv")
+    job_id = request.path_params["job_id"]
+    return result_file(request, "seal_tracks.csv", "text/csv", run_export_filename(RUNS_DIR / job_id, job_id, "tracks", ".csv"))
 
 
 async def result_benchmark(request: Request):
-    return result_file(request, "seal_benchmark.json", "application/json", "seal_benchmark.json")
+    job_id = request.path_params["job_id"]
+    workdir = RUNS_DIR / job_id
+    path = workdir / "seal_benchmark.json"
+    if not path.is_file():
+        return JSONResponse({"error": "This result is not ready."}, status_code=404)
+    try:
+        metrics = normalize_run_metrics(json.loads(path.read_text(encoding="utf-8")), job_id, workdir)
+    except (OSError, json.JSONDecodeError) as exc:
+        return JSONResponse({"error": f"Could not read this benchmark: {exc}"}, status_code=500)
+    filename = run_export_filename(workdir, job_id, "benchmark", ".json")
+    return JSONResponse(metrics, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 def fetch_obis_occurrences(scientific_name: str, longitude: float, latitude: float, radius_km: float) -> dict:
@@ -846,15 +943,18 @@ def fetch_obis_occurrences(scientific_name: str, longitude: float, latitude: flo
         value = math.sin(dlat_rad / 2) ** 2 + math.cos(math.radians(latitude)) * math.cos(math.radians(point["lat"])) * math.sin(dlon_rad / 2) ** 2
         point["is_local"] = 6371.0088 * 2 * math.atan2(math.sqrt(value), math.sqrt(1 - value)) <= radius_km
     points = []
-    seen_points = set()
+    seen_points = {}
     for point in global_points + local_points:
         signature = (round(point["lon"], 5), round(point["lat"], 5), point["date"], point["dataset"])
         if signature in seen_points:
+            index = seen_points[signature]
+            points[index]["is_local"] = points[index].get("is_local", False) or point.get("is_local", False)
             continue
-        seen_points.add(signature)
+        seen_points[signature] = len(points)
         points.append(point)
     result = {"total": int(global_data.get("total", 0)),
-              "local_window_total": int(local_data.get("total", 0)), "points": points}
+              "local_window_total": int(local_data.get("total", 0)),
+              "local_sample_count": sum(bool(point.get("is_local")) for point in points), "points": points}
     with occurrence_cache_lock:
         occurrence_cache[cache_key] = (now, result)
     return result
@@ -875,7 +975,7 @@ async def species_range(request: Request):
         names = body.get("species", [])
         if not isinstance(names, list):
             return JSONResponse({"error": "Species must be a list of scientific names."}, status_code=400)
-        names = list(dict.fromkeys(str(name).strip()[:120] for name in names if str(name).strip()))[:12]
+        names = list(dict.fromkeys(str(name).strip()[:120] for name in names if str(name).strip()))
         if not names:
             return JSONResponse({"error": "This run has no labelled species candidates to compare."}, status_code=400)
         async def get_one(name):
@@ -909,7 +1009,9 @@ async def result_artifact(request: Request):
     if name not in artifacts:
         return JSONResponse({"error": "Unknown result artifact."}, status_code=404)
     filename, media_type = artifacts[name]
-    return result_file(request, filename, media_type, filename)
+    job_id = request.path_params["job_id"]
+    kind = "deliverables" if name == "bundle.zip" else Path(filename).stem
+    return result_file(request, filename, media_type, run_export_filename(RUNS_DIR / job_id, job_id, kind, Path(filename).suffix))
 
 
 def build_report_pdf(title: str, subtitle: str, metric_rows: list[tuple[str, str]],
@@ -1094,11 +1196,13 @@ def build_report_pdf(title: str, subtitle: str, metric_rows: list[tuple[str, str
 
 
 def make_job_report(workdir: Path, selected_range_species: str | None = None) -> bytes:
-    metrics = json.loads((workdir / "seal_benchmark.json").read_text(encoding="utf-8"))
+    metrics = normalize_run_metrics(json.loads((workdir / "seal_benchmark.json").read_text(encoding="utf-8")), workdir.name, workdir)
     species = metrics.get("species_classification") or {}
     bg = metrics.get("background_video_check") or {}
     metrics_rows = [
         ("Input video", metrics.get("source_filename", "Uploaded video")),
+        ("Run date / time (UTC)", metrics.get("run_started_at", "Not recorded")),
+        ("Job ID", metrics.get("job_id", workdir.name)),
         ("Model", metrics.get("model_file", "Fishial detector")),
         ("Resolution / source rate", f"{metrics.get('resolution', '—')} / {metrics.get('video_fps', '—')} FPS"),
         ("Frames analyzed", f"{metrics.get('frames_processed', 0):,}"),
@@ -1157,14 +1261,15 @@ def make_job_report(workdir: Path, selected_range_species: str | None = None) ->
 
 
 async def job_report(request: Request):
-    workdir = RUNS_DIR / request.path_params["job_id"]
-    report_path = workdir / "seal_report.pdf"
+    job_id = request.path_params["job_id"]
+    workdir = RUNS_DIR / job_id
+    report_path = workdir / f"seal_report_{job_id}.pdf"
     if not (workdir / "seal_benchmark.json").is_file():
         return JSONResponse({"error": "The report is available after detection and species labelling finish."}, status_code=404)
     try:
         content = await run_in_threadpool(make_job_report, workdir, request.query_params.get("range_species"))
         report_path.write_bytes(content)
-        return FileResponse(report_path, media_type="application/pdf", filename="seal_analysis_report.pdf")
+        return FileResponse(report_path, media_type="application/pdf", filename=run_export_filename(workdir, job_id, "report", ".pdf"))
     except Exception as exc:
         return JSONResponse({"error": f"Could not create the report PDF: {exc}"}, status_code=500)
 
@@ -1184,7 +1289,7 @@ async def live_report(request: Request):
         snapshot["count_history"] = list(session.get("count_history", []))
         snapshot["centroid_history"] = list(session.get("centroid_history", []))
     folder.mkdir(parents=True, exist_ok=True)
-    report_path = folder / "seal_live_report.pdf"
+    report_path = folder / f"seal_live_report_{session_id}.pdf"
     try:
         points = [(item.get("t", 0), item.get("detections", 0)) for item in snapshot["count_history"]]
         metrics_rows = [
@@ -1206,7 +1311,8 @@ async def live_report(request: Request):
                                            "Track IDs are temporary ByteTrack assignments. Positions are image-pixel estimates.",
                                            snapshot.get("centroid_history", []))
         report_path.write_bytes(content)
-        return FileResponse(report_path, media_type="application/pdf", filename="seal_live_report.pdf")
+        run_date = str(snapshot.get("run_started_at", ""))[:10].replace("-", "") or time.strftime("%Y%m%d", time.gmtime())
+        return FileResponse(report_path, media_type="application/pdf", filename=f"seal_live_report_{run_date}_{session_id}.pdf")
     except Exception as exc:
         return JSONResponse({"error": f"Could not create the live report PDF: {exc}"}, status_code=500)
 
